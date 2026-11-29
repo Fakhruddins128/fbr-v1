@@ -29,6 +29,7 @@ import {
   OutlinedInput,
   Stack,
   InputAdornment,
+  Checkbox,
 } from '@mui/material';
 import Grid from '@mui/material/Grid';
 import {
@@ -48,11 +49,18 @@ import { downloadCSVFile } from '../utils/formatUtils';
 import useTableControls from '../hooks/useTableControls';
 import SortableTableCell from '../components/common/SortableTableCell';
 import TablePaginationControls from '../components/common/TablePaginationControls';
+import ConfirmDialog from '../components/common/ConfirmDialog';
+import SelectionToolbar from '../components/common/SelectionToolbar';
+import useRowSelection from '../hooks/useRowSelection';
+import { runBulkDelete, describeBulkDelete } from '../utils/bulkDelete';
 import { 
   BUSINESS_ACTIVITIES, 
   SECTORS, 
   getApplicableScenariosForMultiple
 } from '../utils/scenarioValidation';
+
+/** Stable across renders, so the selection hook does not recompute needlessly. */
+const CUSTOMER_ID = (customer: Customer) => customer.id;
 
 interface CustomerFormData {
   buyerNTNCNIC: string;
@@ -117,7 +125,9 @@ const Customers: React.FC = () => {
   const [snackbar, setSnackbar] = useState({
     open: false,
     message: '',
-    severity: 'success' as 'success' | 'error',
+    // 'warning' covers a bulk delete where some rows went and others did not,
+    // which is neither a success nor a plain failure.
+    severity: 'success' as 'success' | 'error' | 'warning',
   });
   const [uploading, setUploading] = useState(false);
 
@@ -131,7 +141,7 @@ const Customers: React.FC = () => {
   // State for applicable scenarios
   const [applicableScenarios, setApplicableScenarios] = useState<string[]>([]);
 
-  const showSnackbar = useCallback((message: string, severity: 'success' | 'error') => {
+  const showSnackbar = useCallback((message: string, severity: 'success' | 'error' | 'warning') => {
     setSnackbar({ open: true, message, severity });
   }, []);
 
@@ -242,17 +252,44 @@ const Customers: React.FC = () => {
     setOpenDialog(true);
   };
 
-  const handleDeleteCustomer = async (customerId: string) => {
+  // This page previously deleted on a single click with no confirmation at all.
+  // Both the row button and the toolbar now route through the same dialog, so
+  // there is no path to a deletion that was not agreed to.
+  const confirmDeleteOne = (customer: Customer) => setPendingDelete([customer]);
+  const confirmDeleteSelected = () => {
+    if (selection.selectedCount > 0) {
+      setPendingDelete(selection.selectedRows);
+    }
+  };
+
+  const runDelete = async () => {
+    if (!pendingDelete || pendingDelete.length === 0) {
+      return;
+    }
+
+    setDeleting(true);
     try {
-      const response = await customerApi.deleteCustomer(customerId);
-      if (response.success) {
-        setCustomers(customers.filter(customer => customer.id !== customerId));
-        showSnackbar('Customer deleted successfully', 'success');
-      } else {
-        showSnackbar(response.message || 'Failed to delete customer', 'error');
+      const outcome = await runBulkDelete(
+        pendingDelete,
+        (customer) => customerApi.deleteCustomer(customer.id),
+        (customer) => customer.buyerBusinessName || customer.buyerNTNCNIC
+      );
+
+      const { message, severity } = describeBulkDelete(outcome, 'customers', 'customer');
+      showSnackbar(message, severity);
+
+      // Only the rows that actually went are dropped from local state, so a
+      // failed deletion leaves its row visible instead of vanishing from the
+      // list while still existing on the server.
+      if (outcome.deletedRows.length > 0) {
+        const removed = new Set(outcome.deletedRows.map((customer) => customer.id));
+        setCustomers((previous) => previous.filter((customer) => !removed.has(customer.id)));
       }
-    } catch (error) {
-      showSnackbar('Error deleting customer', 'error');
+
+      selection.clear();
+      setPendingDelete(null);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -468,6 +505,17 @@ const Customers: React.FC = () => {
     initialSortKey: 'buyerBusinessName'
   });
 
+  const selection = useRowSelection<Customer>({
+    rows: controls.rows,
+    pageRows: controls.pageRows,
+    getId: CUSTOMER_ID
+  });
+
+  // Holds what is pending confirmation. Null means no dialog is open, which is
+  // also the only state in which nothing can be deleted.
+  const [pendingDelete, setPendingDelete] = useState<Customer[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
 
 
   return (
@@ -656,10 +704,29 @@ const Customers: React.FC = () => {
           </Typography>
         </Stack>
 
+        <SelectionToolbar
+          selectedCount={selection.selectedCount}
+          noun="customers"
+          nounSingular="customer"
+          onDelete={confirmDeleteSelected}
+          onClear={selection.clear}
+          disabled={deleting}
+        />
+
         <TableContainer>
           <Table>
             <TableHead sx={{ backgroundColor: 'grey.50' }}>
               <TableRow>
+                <TableCell padding="checkbox">
+                  <Checkbox
+                    color="primary"
+                    checked={selection.pageState === 'all'}
+                    indeterminate={selection.pageState === 'some'}
+                    onChange={selection.togglePage}
+                    disabled={controls.pageRows.length === 0}
+                    inputProps={{ 'aria-label': 'Select all customers on this page' }}
+                  />
+                </TableCell>
                 <SortableTableCell columnKey="buyerNTNCNIC" label="NTN/CNIC" sort={controls} />
                 <SortableTableCell columnKey="buyerNIC" label="NIC" sort={controls} />
                 <SortableTableCell columnKey="buyerNTN" label="NTN" sort={controls} />
@@ -673,7 +740,21 @@ const Customers: React.FC = () => {
             </TableHead>
             <TableBody>
               {controls.pageRows.map((customer) => (
-                <TableRow key={customer.id} hover>
+                <TableRow
+                  key={customer.id}
+                  hover
+                  selected={selection.isSelected(customer.id)}
+                >
+                  <TableCell padding="checkbox">
+                    <Checkbox
+                      color="primary"
+                      checked={selection.isSelected(customer.id)}
+                      onChange={() => selection.toggle(customer.id)}
+                      inputProps={{
+                        'aria-label': `Select ${customer.buyerBusinessName || customer.buyerNTNCNIC}`
+                      }}
+                    />
+                  </TableCell>
                   <TableCell>{customer.buyerNTNCNIC}</TableCell>
                   <TableCell>{customer.buyerNIC || 'N/A'}</TableCell>
                   <TableCell>{customer.buyerNTN || 'N/A'}</TableCell>
@@ -702,12 +783,23 @@ const Customers: React.FC = () => {
                     >
                       <EditIcon />
                     </IconButton>
-                    <IconButton size="small" color="error" onClick={() => handleDeleteCustomer(customer.id)}>
+                    <IconButton size="small" color="error" onClick={() => confirmDeleteOne(customer)}>
                       <DeleteIcon />
                     </IconButton>
                   </TableCell>
                 </TableRow>
               ))}
+              {controls.pageRows.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={10} align="center" sx={{ py: 3 }}>
+                    <Typography variant="body2" color="text.secondary">
+                      {customers.length === 0
+                        ? 'No customers found. Click "Add Customer" to create your first customer.'
+                        : 'No customers match the current search or filters.'}
+                    </Typography>
+                  </TableCell>
+                </TableRow>
+              )}
             </TableBody>
           </Table>
         </TableContainer>
@@ -916,6 +1008,31 @@ const Customers: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* /api/customers deactivates rather than deletes (IsActive = 0), so the
+          wording says so: nothing already invoiced to the customer is lost. */}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={
+          pendingDelete && pendingDelete.length > 1
+            ? `Delete ${pendingDelete.length} customers?`
+            : 'Delete this customer?'
+        }
+        message={
+          pendingDelete && pendingDelete.length > 1
+            ? 'These customers will be removed from the list:'
+            : 'This customer will be removed from the list:'
+        }
+        names={(pendingDelete || []).map(
+          (customer) => `${customer.buyerBusinessName} — ${customer.buyerNTNCNIC}`
+        )}
+        warning="Past invoices raised to the customer are kept. The customer is deactivated, not erased, but it will no longer be selectable on a new invoice."
+        confirmLabel={deleting ? 'Deleting...' : 'Delete'}
+        destructive
+        busy={deleting}
+        onConfirm={runDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
 
       {/* Snackbar for notifications */}
       <Snackbar

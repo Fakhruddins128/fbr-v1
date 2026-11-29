@@ -56,6 +56,7 @@ import {
   type BusinessActivity,
   type Sector,
 } from '../utils/scenarioValidation';
+import ConfirmDialog from '../components/common/ConfirmDialog';
 
 interface ScenarioMapping {
   id: string;
@@ -327,13 +328,17 @@ const ScenarioManagement: React.FC = () => {
     }
   };
 
-  const handleDeleteScenario = async (scenarioId: string) => {
-    try {
-      setScenarios(scenarios.filter(s => s.id !== scenarioId));
-      showSnackbar('Scenario deleted successfully', 'success');
-    } catch (error) {
-      showSnackbar('Error deleting scenario', 'error');
+  // This was the one delete in the app with no confirmation of any kind.
+  const [pendingDelete, setPendingDelete] = useState<ScenarioMapping | null>(null);
+
+  const runDeleteScenario = () => {
+    if (!pendingDelete) {
+      return;
     }
+
+    setScenarios((previous) => previous.filter((s) => s.id !== pendingDelete.id));
+    showSnackbar('Scenario mapping removed', 'success');
+    setPendingDelete(null);
   };
 
   // Filter scenarios based on search and filters
@@ -572,7 +577,7 @@ const ScenarioManagement: React.FC = () => {
                       </IconButton>
                       <IconButton
                         size="small"
-                        onClick={() => handleDeleteScenario(scenario.id)}
+                        onClick={() => setPendingDelete(scenario)}
                         color="error"
                       >
                         <DeleteIcon />
@@ -747,6 +752,22 @@ const ScenarioManagement: React.FC = () => {
       </Dialog>
 
       {/* Snackbar for notifications */}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title="Remove this scenario mapping?"
+        message="This mapping will be removed:"
+        names={
+          pendingDelete
+            ? [`${pendingDelete.businessActivity} — ${pendingDelete.sector}`]
+            : []
+        }
+        warning="Removing a mapping changes which FBR scenarios the app offers for that business activity and sector combination."
+        confirmLabel="Remove"
+        destructive
+        onConfirm={runDeleteScenario}
+        onCancel={() => setPendingDelete(null)}
+      />
+
       <Snackbar
         open={snackbar.open}
         autoHideDuration={6000}

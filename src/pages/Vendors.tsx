@@ -31,6 +31,7 @@ import {
   OutlinedInput,
   Stack,
   InputAdornment,
+  Checkbox,
 } from '@mui/material';
 import {
   Add as AddIcon,
@@ -56,6 +57,13 @@ import { downloadCSVFile } from '../utils/formatUtils';
 import useTableControls from '../hooks/useTableControls';
 import SortableTableCell from '../components/common/SortableTableCell';
 import TablePaginationControls from '../components/common/TablePaginationControls';
+import ConfirmDialog from '../components/common/ConfirmDialog';
+import SelectionToolbar from '../components/common/SelectionToolbar';
+import useRowSelection from '../hooks/useRowSelection';
+import { runBulkDelete, describeBulkDelete } from '../utils/bulkDelete';
+
+/** Stable across renders, so the selection hook does not recompute needlessly. */
+const VENDOR_ID = (vendor: Vendor) => vendor.vendorId;
 
 interface VendorFormData {
   vendorName: string;
@@ -110,7 +118,9 @@ const Vendors: React.FC = () => {
   const [snackbar, setSnackbar] = useState({
     open: false,
     message: '',
-    severity: 'success' as 'success' | 'error',
+    // 'warning' covers a bulk delete where some rows went and others did not,
+    // which is neither a success nor a plain failure.
+    severity: 'success' as 'success' | 'error' | 'warning',
   });
   const [submitting, setSubmitting] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -120,7 +130,7 @@ const Vendors: React.FC = () => {
   const businessActivityOptions = BUSINESS_ACTIVITIES;
   const sectorOptions = SECTORS;
 
-  const showSnackbar = useCallback((message: string, severity: 'success' | 'error') => {
+  const showSnackbar = useCallback((message: string, severity: 'success' | 'error' | 'warning') => {
     setSnackbar({ open: true, message, severity });
   }, []);
 
@@ -319,22 +329,36 @@ const Vendors: React.FC = () => {
     }
   };
 
-  const handleDelete = async (vendorId: string) => {
-    if (!window.confirm('Are you sure you want to delete this vendor?')) {
+  // Both the row button and the toolbar route through the same confirmation,
+  // so there is no path to a deletion that was not agreed to.
+  const confirmDeleteOne = (vendor: Vendor) => setPendingDelete([vendor]);
+  const confirmDeleteSelected = () => {
+    if (selection.selectedCount > 0) {
+      setPendingDelete(selection.selectedRows);
+    }
+  };
+
+  const runDelete = async () => {
+    if (!pendingDelete || pendingDelete.length === 0) {
       return;
     }
 
+    setDeleting(true);
     try {
-      const response = await vendorApi.deleteVendor(vendorId);
-      if (response.success) {
-        showSnackbar('Vendor deleted successfully', 'success');
-        fetchVendors();
-      } else {
-        showSnackbar(response.error || 'Failed to delete vendor', 'error');
-      }
-    } catch (error) {
-      console.error('Error deleting vendor:', error);
-      showSnackbar('Failed to delete vendor', 'error');
+      const outcome = await runBulkDelete(
+        pendingDelete,
+        (vendor) => vendorApi.deleteVendor(vendor.vendorId),
+        (vendor) => vendor.vendorName || vendor.vendorNTN
+      );
+
+      const { message, severity } = describeBulkDelete(outcome, 'vendors', 'vendor');
+      showSnackbar(message, severity);
+
+      selection.clear();
+      setPendingDelete(null);
+      fetchVendors();
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -491,6 +515,17 @@ const Vendors: React.FC = () => {
     sortAccessors: SORT_ACCESSORS,
     initialSortKey: 'vendorName'
   });
+
+  const selection = useRowSelection<Vendor>({
+    rows: controls.rows,
+    pageRows: controls.pageRows,
+    getId: VENDOR_ID
+  });
+
+  // Holds what is pending confirmation. Null means no dialog is open, which is
+  // also the only state in which nothing can be deleted.
+  const [pendingDelete, setPendingDelete] = useState<Vendor[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   if (loading) {
     return (
@@ -652,11 +687,29 @@ const Vendors: React.FC = () => {
           </Typography>
         </Stack>
 
+        <SelectionToolbar
+          selectedCount={selection.selectedCount}
+          noun="vendors"
+          nounSingular="vendor"
+          onDelete={confirmDeleteSelected}
+          onClear={selection.clear}
+          disabled={deleting}
+        />
+
         <TableContainer>
           <Table>
             <TableHead sx={{ backgroundColor: 'grey.50' }}>
               <TableRow>
-                
+                <TableCell padding="checkbox">
+                  <Checkbox
+                    color="primary"
+                    checked={selection.pageState === 'all'}
+                    indeterminate={selection.pageState === 'some'}
+                    onChange={selection.togglePage}
+                    disabled={controls.pageRows.length === 0}
+                    inputProps={{ 'aria-label': 'Select all vendors on this page' }}
+                  />
+                </TableCell>
                 <SortableTableCell columnKey="vendorNTN" label="CNIC/NTN" sort={controls} />
                 <SortableTableCell columnKey="vendorCNIC" label="Registration No." sort={controls} />
                 <SortableTableCell columnKey="vendorName" label="Vendor Name" sort={controls} />
@@ -668,7 +721,19 @@ const Vendors: React.FC = () => {
             </TableHead>
             <TableBody>
               {controls.pageRows.map((vendor) => (
-                <TableRow key={vendor.vendorId} hover>
+                <TableRow
+                  key={vendor.vendorId}
+                  hover
+                  selected={selection.isSelected(vendor.vendorId)}
+                >
+                  <TableCell padding="checkbox">
+                    <Checkbox
+                      color="primary"
+                      checked={selection.isSelected(vendor.vendorId)}
+                      onChange={() => selection.toggle(vendor.vendorId)}
+                      inputProps={{ 'aria-label': `Select ${vendor.vendorName || vendor.vendorNTN}` }}
+                    />
+                  </TableCell>
                   <TableCell>{vendor.vendorNTN}</TableCell>
                   <TableCell>{vendor.vendorCNIC || 'N/A'}</TableCell>
                   <TableCell>{vendor.vendorName}</TableCell>
@@ -700,7 +765,7 @@ const Vendors: React.FC = () => {
                     <Tooltip title="Delete Vendor">
                       <IconButton
                         size="small"
-                        onClick={() => handleDelete(vendor.vendorId)}
+                        onClick={() => confirmDeleteOne(vendor)}
                         color="error"
                       >
                         <DeleteIcon />
@@ -711,7 +776,7 @@ const Vendors: React.FC = () => {
               ))}
               {vendors.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} align="center" sx={{ py: 4 }}>
+                  <TableCell colSpan={8} align="center" sx={{ py: 4 }}>
                     <Typography variant="body1" color="text.secondary">
                       No vendors found. Click "Add Vendor" to create your first vendor.
                     </Typography>
@@ -911,6 +976,31 @@ const Vendors: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* /api/vendors deactivates rather than deletes (IsActive = 0), so the
+          wording says so: nothing already recorded against the vendor is lost. */}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={
+          pendingDelete && pendingDelete.length > 1
+            ? `Delete ${pendingDelete.length} vendors?`
+            : 'Delete this vendor?'
+        }
+        message={
+          pendingDelete && pendingDelete.length > 1
+            ? 'These vendors will be removed from the list:'
+            : 'This vendor will be removed from the list:'
+        }
+        names={(pendingDelete || []).map(
+          (vendor) => `${vendor.vendorName} — ${vendor.vendorNTN}`
+        )}
+        warning="Past purchases recorded against the vendor are kept. The vendor is deactivated, not erased, but it will no longer be selectable."
+        confirmLabel={deleting ? 'Deleting...' : 'Delete'}
+        destructive
+        busy={deleting}
+        onConfirm={runDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
 
       {/* Snackbar for notifications */}
       <Snackbar

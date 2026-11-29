@@ -29,6 +29,7 @@ import {
   Tooltip,
   Stack,
   InputAdornment,
+  Checkbox,
 } from '@mui/material';
 import Grid from '@mui/material/Grid';
 import {
@@ -45,10 +46,17 @@ import {
   Search as SearchIcon,
 } from '@mui/icons-material';
 import { downloadCSVFile, formatCurrency, formatDate, parseCSV } from '../utils/formatUtils';
+import { runBulkDelete, describeBulkDelete } from '../utils/bulkDelete';
 import useTableControls from '../hooks/useTableControls';
+import useRowSelection from '../hooks/useRowSelection';
 import SortableTableCell from '../components/common/SortableTableCell';
 import TablePaginationControls from '../components/common/TablePaginationControls';
+import ConfirmDialog from '../components/common/ConfirmDialog';
+import SelectionToolbar from '../components/common/SelectionToolbar';
 import { itemsApi, Item, CreateItemRequest } from '../api/itemsApi';
+
+/** Stable across renders, so the selection hook does not recompute needlessly. */
+const ITEM_ID = (item: Item) => item.itemId;
 
 interface ItemFormData {
   hsCode: string;
@@ -92,7 +100,9 @@ const Items: React.FC = () => {
   const [snackbar, setSnackbar] = useState({
     open: false,
     message: '',
-    severity: 'success' as 'success' | 'error',
+    // 'warning' covers a bulk delete where some rows went and others did not,
+    // which is neither a success nor a plain failure.
+    severity: 'success' as 'success' | 'error' | 'warning',
   });
   const [submitting, setSubmitting] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -101,7 +111,7 @@ const Items: React.FC = () => {
 
   const uoms = ['1000 kWh', '40KG', 'Bag', 'Barrels', 'Bill of lading', 'Carat', 'Cubic Metre', 'Dozen', 'Foot', 'Gallon', 'Gram', 'KG', 'Kilogram', 'KWH', 'Liter', 'Mega Watt', 'Meter', 'MMBTU', 'MT', 'NO', 'Numbers, pieces, units', 'Others', 'Packs', 'Pair', 'Pcs', 'Pound', 'SET', 'Square Foot', 'Square Metre', 'SqY', 'Thousand Unit', 'Timber Logs'];
 
-  const showSnackbar = useCallback((message: string, severity: 'success' | 'error') => {
+  const showSnackbar = useCallback((message: string, severity: 'success' | 'error' | 'warning') => {
     setSnackbar({ open: true, message, severity });
   }, []);
 
@@ -209,21 +219,39 @@ const Items: React.FC = () => {
     }
   };
 
-  const handleDelete = async (itemId: string) => {
-    if (!window.confirm('Are you sure you want to delete this item?')) {
+  // Both the row button and the toolbar route through the same confirmation,
+  // so there is no path to a deletion that was not agreed to.
+  const confirmDeleteOne = (item: Item) => setPendingDelete([item]);
+  const confirmDeleteSelected = () => {
+    if (selection.selectedCount > 0) {
+      setPendingDelete(selection.selectedRows);
+    }
+  };
+
+  const runDelete = async () => {
+    if (!pendingDelete || pendingDelete.length === 0) {
       return;
     }
 
+    setDeleting(true);
     try {
-      const response = await itemsApi.deleteItem(itemId);
-      if (response.success) {
-        showSnackbar('Item deleted successfully', 'success');
-        fetchItems();
-      } else {
-        showSnackbar(response.message || 'Failed to delete item', 'error');
-      }
-    } catch (error) {
-      showSnackbar('Failed to delete item', 'error');
+      const outcome = await runBulkDelete(
+        pendingDelete,
+        (item) => itemsApi.deleteItem(item.itemId),
+        (item) => item.description || item.hsCode
+      );
+
+      const { message, severity } = describeBulkDelete(outcome, 'items', 'item');
+      showSnackbar(message, severity);
+
+      // Cleared before refetching: the selection is derived from the row set,
+      // so anything that did go stays out of it either way, but clearing makes
+      // the toolbar disappear at the same moment the rows do.
+      selection.clear();
+      setPendingDelete(null);
+      fetchItems();
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -375,6 +403,17 @@ const Items: React.FC = () => {
     sortAccessors: SORT_ACCESSORS,
     initialSortKey: 'hsCode'
   });
+
+  const selection = useRowSelection<Item>({
+    rows: controls.rows,
+    pageRows: controls.pageRows,
+    getId: ITEM_ID
+  });
+
+  // Holds what is pending confirmation. Null means no dialog is open, which is
+  // also the only state in which nothing can be deleted.
+  const [pendingDelete, setPendingDelete] = useState<Item[] | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Calculate summary statistics
   const totalItems = items.length;
@@ -585,10 +624,29 @@ const Items: React.FC = () => {
           </Typography>
         </Stack>
 
+        <SelectionToolbar
+          selectedCount={selection.selectedCount}
+          noun="items"
+          nounSingular="item"
+          onDelete={confirmDeleteSelected}
+          onClear={selection.clear}
+          disabled={deleting}
+        />
+
         <TableContainer>
           <Table>
             <TableHead sx={{ backgroundColor: 'grey.50' }}>
               <TableRow>
+                <TableCell padding="checkbox">
+                  <Checkbox
+                    color="primary"
+                    checked={selection.pageState === 'all'}
+                    indeterminate={selection.pageState === 'some'}
+                    onChange={selection.togglePage}
+                    disabled={controls.pageRows.length === 0}
+                    inputProps={{ 'aria-label': 'Select all items on this page' }}
+                  />
+                </TableCell>
                 <SortableTableCell columnKey="hsCode" label="HS Code" sort={controls} />
                 <SortableTableCell columnKey="description" label="Description" sort={controls} />
                 <SortableTableCell columnKey="unitPrice" label="Unit Price" sort={controls} />
@@ -603,7 +661,19 @@ const Items: React.FC = () => {
             </TableHead>
             <TableBody>
               {controls.pageRows.map((item) => (
-                <TableRow key={item.itemId} hover>
+                <TableRow
+                  key={item.itemId}
+                  hover
+                  selected={selection.isSelected(item.itemId)}
+                >
+                  <TableCell padding="checkbox">
+                    <Checkbox
+                      color="primary"
+                      checked={selection.isSelected(item.itemId)}
+                      onChange={() => selection.toggle(item.itemId)}
+                      inputProps={{ 'aria-label': `Select ${item.description || item.hsCode}` }}
+                    />
+                  </TableCell>
                   <TableCell>{item.hsCode}</TableCell>
                   <TableCell>
                     <Tooltip title={item.description}>
@@ -648,7 +718,7 @@ const Items: React.FC = () => {
                     <Tooltip title="Delete Item">
                       <IconButton
                         size="small"
-                        onClick={() => handleDelete(item.itemId)}
+                        onClick={() => confirmDeleteOne(item)}
                         color="error"
                       >
                         <DeleteIcon />
@@ -659,7 +729,7 @@ const Items: React.FC = () => {
               ))}
               {items.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={8} align="center" sx={{ py: 3 }}>
+                  <TableCell colSpan={11} align="center" sx={{ py: 3 }}>
                     <Typography variant="body2" color="text.secondary">
                       No items found. Click "Add Item" to create your first item.
                     </Typography>
@@ -779,6 +849,31 @@ const Items: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      {/* Deletion is permanent here: /api/items issues a real DELETE, unlike
+          customers and vendors which are deactivated. */}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        title={
+          pendingDelete && pendingDelete.length > 1
+            ? `Delete ${pendingDelete.length} items?`
+            : 'Delete this item?'
+        }
+        message={
+          pendingDelete && pendingDelete.length > 1
+            ? 'These items will be removed permanently:'
+            : 'This item will be removed permanently:'
+        }
+        names={(pendingDelete || []).map(
+          (item) => `${item.hsCode} — ${item.description}`
+        )}
+        warning="An item that already appears on a purchase cannot be deleted. Stock history is derived from items, so removing one changes past stock figures."
+        confirmLabel={deleting ? 'Deleting...' : 'Delete'}
+        destructive
+        busy={deleting}
+        onConfirm={runDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
 
       {/* Snackbar for notifications */}
       <Snackbar
