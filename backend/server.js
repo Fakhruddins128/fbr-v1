@@ -9,6 +9,20 @@ const {
   invoiceLineSql,
   probeInvoiceItemColumns,
 } = require("./lib/invoiceLineSql");
+const {
+  normaliseKey,
+  isUniqueViolation,
+  findDuplicateOnUpdate,
+  findDuplicateItem,
+  findDuplicateCustomer,
+  findDuplicateVendor,
+  findItemUsage,
+  findCustomerUsage,
+  findVendorUsage,
+  describeDuplicate,
+  describeUsage,
+} = require("./lib/entityRules");
+const { runImport } = require("./lib/bulkImport");
 
 // Load environment variables
 dotenv.config();
@@ -3514,6 +3528,15 @@ app.post("/api/items", authenticateToken, async (req, res) => {
 
     if (isDbConnected) {
       const pool = await sql.connect(dbConfig);
+
+      const clash = await findDuplicateItem(pool, companyId, { hsCode, description });
+      if (clash) {
+        return res.status(409).json({
+          success: false,
+          message: describeDuplicate("item", `${clash.HSCode} - ${clash.Description}`),
+        });
+      }
+
       const result = await pool
         .request()
         .input("hsCode", sql.VarChar(50), hsCode)
@@ -3559,6 +3582,16 @@ app.post("/api/items", authenticateToken, async (req, res) => {
     }
   } catch (error) {
     console.error("Error creating item:", error);
+
+    // Two requests passed the duplicate check at the same time and the unique
+    // index caught the loser. Same answer as the pre-check, not a 500.
+    if (isUniqueViolation(error)) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate("item"),
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: "Failed to create item",
@@ -3596,6 +3629,18 @@ app.put("/api/items/:id", authenticateToken, async (req, res) => {
 
     if (isDbConnected) {
       const pool = await sql.connect(dbConfig);
+
+      const clash = await findDuplicateOnUpdate(pool, "item", companyId, id, {
+        hsCode,
+        description,
+      });
+      if (clash) {
+        return res.status(409).json({
+          success: false,
+          message: describeDuplicate("item", `${clash.HSCode} - ${clash.Description}`),
+        });
+      }
+
       const result = await pool
         .request()
         .input("itemId", sql.UniqueIdentifier, id)
@@ -3654,6 +3699,16 @@ app.put("/api/items/:id", authenticateToken, async (req, res) => {
     }
   } catch (error) {
     console.error("Error updating item:", error);
+
+    // Two requests passed the duplicate check at the same time and the unique
+    // index caught the loser. Same answer as the pre-check, not a 500.
+    if (isUniqueViolation(error)) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate("item"),
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: "Failed to update item",
@@ -3675,6 +3730,19 @@ app.delete("/api/items/:id", authenticateToken, async (req, res) => {
 
     if (isDbConnected) {
       const pool = await sql.connect(dbConfig);
+
+      // Checked before deleting, not left to a foreign key. Invoice lines match
+      // items on HSCode plus ProductDescription and have no constraint at all,
+      // so the database would happily remove an item three invoices depend on.
+      const usage = await findItemUsage(pool, companyId, id);
+      if (usage.length > 0) {
+        return res.status(409).json({
+          success: false,
+          message: describeUsage("item", usage),
+          usage,
+        });
+      }
+
       const result = await pool
         .request()
         .input("itemId", sql.UniqueIdentifier, id)
@@ -4191,6 +4259,20 @@ app.post("/api/customers", authenticateToken, async (req, res) => {
     }
 
     const pool = await sql.connect(dbConfig);
+
+    const clash = await findDuplicateCustomer(pool, req.user.companyId, {
+      buyerNTNCNIC,
+    });
+    if (clash) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate(
+          "customer",
+          `${clash.Buyer_Business_Name} (${clash.Buyer_NTNCNIC})`
+        ),
+      });
+    }
+
     const result = await pool
       .request()
       .input("companyId", sql.UniqueIdentifier, req.user.companyId)
@@ -4240,6 +4322,16 @@ app.post("/api/customers", authenticateToken, async (req, res) => {
     });
   } catch (error) {
     console.error("Error creating customer:", error);
+
+    // Two requests passed the duplicate check at the same time and the unique
+    // index caught the loser. Same answer as the pre-check, not a 500.
+    if (isUniqueViolation(error)) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate("customer"),
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: "Failed to create customer",
@@ -4282,6 +4374,24 @@ app.put("/api/customers/:id", authenticateToken, async (req, res) => {
     }
 
     const pool = await sql.connect(dbConfig);
+
+    const clash = await findDuplicateOnUpdate(
+      pool,
+      "customer",
+      req.user.companyId,
+      id,
+      { buyerNTNCNIC }
+    );
+    if (clash) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate(
+          "customer",
+          `${clash.Buyer_Business_Name} (${clash.Buyer_NTNCNIC})`
+        ),
+      });
+    }
+
     const result = await pool
       .request()
       .input("customerId", sql.UniqueIdentifier, id)
@@ -4354,6 +4464,16 @@ app.put("/api/customers/:id", authenticateToken, async (req, res) => {
     });
   } catch (error) {
     console.error("Error updating customer:", error);
+
+    // Two requests passed the duplicate check at the same time and the unique
+    // index caught the loser. Same answer as the pre-check, not a 500.
+    if (isUniqueViolation(error)) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate("customer"),
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: "Failed to update customer",
@@ -4368,6 +4488,16 @@ app.delete("/api/customers/:id", authenticateToken, async (req, res) => {
     const { id } = req.params;
 
     const pool = await sql.connect(dbConfig);
+
+    const usage = await findCustomerUsage(pool, req.user.companyId, id);
+    if (usage.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: describeUsage("customer", usage),
+        usage,
+      });
+    }
+
     const result = await pool
       .request()
       .input("customerId", sql.UniqueIdentifier, id)
@@ -4525,6 +4655,18 @@ app.post("/api/vendors", authenticateToken, async (req, res) => {
     }
 
     const pool = await sql.connect(dbConfig);
+
+    const clash = await findDuplicateVendor(pool, companyId, { vendorNTN });
+    if (clash) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate(
+          "vendor",
+          `${clash.VendorName} (${clash.VendorNTN})`
+        ),
+      });
+    }
+
     const result = await pool
       .request()
       .input("companyId", sql.UniqueIdentifier, companyId)
@@ -4562,6 +4704,16 @@ app.post("/api/vendors", authenticateToken, async (req, res) => {
     });
   } catch (error) {
     console.error("Error creating vendor:", error);
+
+    // Two requests passed the duplicate check at the same time and the unique
+    // index caught the loser. Same answer as the pre-check, not a 500.
+    if (isUniqueViolation(error)) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate("vendor"),
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: "Failed to create vendor",
@@ -4606,6 +4758,20 @@ app.put("/api/vendors/:id", authenticateToken, async (req, res) => {
     }
 
     const pool = await sql.connect(dbConfig);
+
+    const clash = await findDuplicateOnUpdate(pool, "vendor", companyId, id, {
+      vendorNTN,
+    });
+    if (clash) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate(
+          "vendor",
+          `${clash.VendorName} (${clash.VendorNTN})`
+        ),
+      });
+    }
+
     const result = await pool
       .request()
       .input("vendorId", sql.UniqueIdentifier, id)
@@ -4655,6 +4821,16 @@ app.put("/api/vendors/:id", authenticateToken, async (req, res) => {
     });
   } catch (error) {
     console.error("Error updating vendor:", error);
+
+    // Two requests passed the duplicate check at the same time and the unique
+    // index caught the loser. Same answer as the pre-check, not a 500.
+    if (isUniqueViolation(error)) {
+      return res.status(409).json({
+        success: false,
+        message: describeDuplicate("vendor"),
+      });
+    }
+
     res.status(500).json({
       success: false,
       message: "Failed to update vendor",
@@ -4675,6 +4851,16 @@ app.delete("/api/vendors/:id", authenticateToken, async (req, res) => {
     }
 
     const pool = await sql.connect(dbConfig);
+
+    const usage = await findVendorUsage(pool, companyId, id);
+    if (usage.length > 0) {
+      return res.status(409).json({
+        success: false,
+        message: describeUsage("vendor", usage),
+        usage,
+      });
+    }
+
     const result = await pool
       .request()
       .input("vendorId", sql.UniqueIdentifier, id)
@@ -6199,6 +6385,382 @@ app.post("/api/migrate/vendor-contactpersonname", async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Migration failed",
+      error: error.message,
+    });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Bulk CSV import. All or nothing: see backend/lib/bulkImport.js.
+// ---------------------------------------------------------------------------
+
+/** Company the request is acting on, honouring the super admin header. */
+const importCompanyId = (req) => {
+  if (req.user.role === "SUPER_ADMIN" && req.headers["x-company-id"]) {
+    return req.headers["x-company-id"];
+  }
+  return req.user.companyId;
+};
+
+/** Trimmed string, or null for a blank so NOT NULL columns fail loudly. */
+const importText = (value, fallback = null) => {
+  const trimmed = typeof value === "string" ? value.trim() : value;
+  return trimmed === undefined || trimmed === null || trimmed === ""
+    ? fallback
+    : String(trimmed);
+};
+
+const sendImportResult = (res, result) =>
+  res.status(result.errors.length > 0 ? 400 : 200).json({
+    success: result.errors.length === 0,
+    imported: result.imported,
+    errors: result.errors,
+    message:
+      result.errors.length === 0
+        ? `Imported ${result.imported} row${result.imported === 1 ? "" : "s"}`
+        : "Nothing was imported. Fix the rows listed and try again.",
+  });
+
+app.post("/api/items/bulk", authenticateToken, async (req, res) => {
+  try {
+    if (!isDbConnected) {
+      return res
+        .status(503)
+        .json({ success: false, message: "Database not connected", errors: [] });
+    }
+
+    const companyId = importCompanyId(req);
+    const pool = await sql.connect(dbConfig);
+    const rows = req.body && req.body.rows;
+
+    const result = await runImport(
+      pool,
+      {
+        kind: "item",
+        fields: [
+          { field: "hsCode", label: "HSCode", required: true, maxLength: 50 },
+          { field: "description", label: "Description", required: true, maxLength: 255 },
+          { field: "unitPrice", label: "UnitPrice", required: true, numeric: true, min: 0 },
+          { field: "purchaseTaxValue", label: "PurchaseTaxValue", numeric: true, min: 0 },
+          { field: "salesTaxValue", label: "SalesTaxValue", numeric: true, min: 0 },
+          { field: "uom", label: "UoM", required: true, maxLength: 50 },
+          { field: "initialStock", label: "InitialStock", numeric: true, min: 0 },
+        ],
+        keyLabel: "HSCode and Description",
+        keyOf: (row) =>
+          `${normaliseKey(row.hsCode)}|${normaliseKey(row.description)}`,
+        findDuplicate: (db, row) => findDuplicateItem(db, companyId, row),
+        describeExisting: (existing) =>
+          `${existing.HSCode} - ${existing.Description}`,
+        insertRow: (request, row) =>
+          request
+            .input("hsCode", sql.VarChar(50), importText(row.hsCode))
+            .input("description", sql.Text, importText(row.description))
+            .input("unitPrice", sql.Decimal(18, 2), Number(row.unitPrice) || 0)
+            .input("purchaseTaxValue", sql.Decimal(5, 2), Number(row.purchaseTaxValue) || 0)
+            .input("salesTaxValue", sql.Decimal(5, 2), Number(row.salesTaxValue) || 0)
+            .input("uom", sql.NVarChar(50), importText(row.uom))
+            .input("initialStock", sql.Decimal(18, 2), Number(row.initialStock) || 0)
+            .input("companyId", sql.UniqueIdentifier, companyId)
+            .input("createdBy", sql.UniqueIdentifier, req.user.userId).query(`
+              INSERT INTO Items (HSCode, Description, UnitPrice, PurchaseTaxValue, SalesTaxValue, UoM, InitialStock, CompanyID, CreatedBy, ItemCreateDate, IsActive)
+              VALUES (@hsCode, @description, @unitPrice, @purchaseTaxValue, @salesTaxValue, @uom, @initialStock, @companyId, @createdBy, GETDATE(), 1)
+            `),
+      },
+      rows
+    );
+
+    sendImportResult(res, result);
+  } catch (error) {
+    console.error("Error importing items:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to import items. Nothing was saved.",
+      errors: [],
+      error: error.message,
+    });
+  }
+});
+
+app.post("/api/customers/bulk", authenticateToken, async (req, res) => {
+  try {
+    if (!isDbConnected) {
+      return res
+        .status(503)
+        .json({ success: false, message: "Database not connected", errors: [] });
+    }
+
+    const companyId = importCompanyId(req);
+    const pool = await sql.connect(dbConfig);
+    const rows = req.body && req.body.rows;
+
+    const result = await runImport(
+      pool,
+      {
+        kind: "customer",
+        fields: [
+          { field: "buyerNTNCNIC", label: "BuyerNTNCNIC", required: true, maxLength: 20 },
+          { field: "buyerNIC", label: "BuyerNIC", maxLength: 20 },
+          { field: "buyerNTN", label: "BuyerNTN", maxLength: 50 },
+          { field: "buyerBusinessName", label: "BuyerBusinessName", required: true, maxLength: 100 },
+          { field: "buyerProvince", label: "BuyerProvince", required: true, maxLength: 50 },
+          { field: "buyerAddress", label: "BuyerAddress", required: true, maxLength: 255 },
+          { field: "buyerRegistrationType", label: "BuyerRegistrationType", required: true, maxLength: 20 },
+          { field: "buyerRegistrationNo", label: "BuyerRegistrationNo", maxLength: 50 },
+          { field: "buyerEmail", label: "BuyerEmail", maxLength: 100 },
+          { field: "buyerCellphone", label: "BuyerCellphone", maxLength: 20 },
+          { field: "contactPersonName", label: "ContactPersonName", maxLength: 255 },
+        ],
+        keyLabel: "BuyerNTNCNIC",
+        keyOf: (row) => normaliseKey(row.buyerNTNCNIC),
+        findDuplicate: (db, row) => findDuplicateCustomer(db, companyId, row),
+        describeExisting: (existing) =>
+          `${existing.Buyer_Business_Name} (${existing.Buyer_NTNCNIC})`,
+        insertRow: (request, row) =>
+          request
+            .input("companyId", sql.UniqueIdentifier, companyId)
+            .input("buyerNTNCNIC", sql.NVarChar(20), importText(row.buyerNTNCNIC))
+            .input("buyerNIC", sql.NVarChar(20), importText(row.buyerNIC))
+            .input("buyerNTN", sql.NVarChar(50), importText(row.buyerNTN))
+            .input("buyerBusinessName", sql.NVarChar(100), importText(row.buyerBusinessName))
+            .input("buyerProvince", sql.NVarChar(50), importText(row.buyerProvince))
+            .input("buyerAddress", sql.NVarChar(255), importText(row.buyerAddress))
+            .input("buyerRegistrationType", sql.NVarChar(20), importText(row.buyerRegistrationType))
+            .input("buyerRegistrationNo", sql.NVarChar(50), importText(row.buyerRegistrationNo))
+            .input("buyerEmail", sql.NVarChar(100), importText(row.buyerEmail))
+            .input("buyerCellphone", sql.NVarChar(20), importText(row.buyerCellphone))
+            .input("contactPersonName", sql.NVarChar(255), importText(row.contactPersonName))
+            .input("businessActivity", sql.NVarChar(sql.MAX), JSON.stringify(row.businessActivity || []))
+            .input("sector", sql.NVarChar(sql.MAX), JSON.stringify(row.sector || [])).query(`
+              INSERT INTO Customers (
+                CompanyID, Buyer_NTNCNIC, Buyer_NIC, Buyer_NTN, Buyer_Business_Name, Buyer_Province,
+                Buyer_Address, Buyer_RegistrationType, Buyer_RegistrationNo, Buyer_Email,
+                Buyer_Cellphone, ContactPersonName, BusinessActivity, Sector, IsActive, CreatedAt, UpdatedAt
+              )
+              VALUES (
+                @companyId, @buyerNTNCNIC, @buyerNIC, @buyerNTN, @buyerBusinessName, @buyerProvince,
+                @buyerAddress, @buyerRegistrationType, @buyerRegistrationNo, @buyerEmail,
+                @buyerCellphone, @contactPersonName, @businessActivity, @sector, 1, GETDATE(), GETDATE()
+              )
+            `),
+      },
+      rows
+    );
+
+    sendImportResult(res, result);
+  } catch (error) {
+    console.error("Error importing customers:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to import customers. Nothing was saved.",
+      errors: [],
+      error: error.message,
+    });
+  }
+});
+
+app.post("/api/vendors/bulk", authenticateToken, async (req, res) => {
+  try {
+    if (!isDbConnected) {
+      return res
+        .status(503)
+        .json({ success: false, message: "Database not connected", errors: [] });
+    }
+
+    const companyId = importCompanyId(req);
+    const pool = await sql.connect(dbConfig);
+    const rows = req.body && req.body.rows;
+
+    const result = await runImport(
+      pool,
+      {
+        kind: "vendor",
+        fields: [
+          { field: "vendorName", label: "VendorName", required: true, maxLength: 255 },
+          { field: "vendorNTN", label: "VendorNTN", required: true, maxLength: 50 },
+          { field: "vendorCNIC", label: "VendorCNIC", maxLength: 15 },
+          { field: "contactPersonName", label: "ContactPersonName", maxLength: 255 },
+          { field: "vendorAddress", label: "VendorAddress", required: true, maxLength: 500 },
+          { field: "vendorPhone", label: "VendorPhone", required: true, maxLength: 20 },
+          { field: "vendorEmail", label: "VendorEmail", required: true, maxLength: 255 },
+        ],
+        keyLabel: "VendorNTN",
+        keyOf: (row) => normaliseKey(row.vendorNTN),
+        findDuplicate: (db, row) => findDuplicateVendor(db, companyId, row),
+        describeExisting: (existing) =>
+          `${existing.VendorName} (${existing.VendorNTN})`,
+        insertRow: (request, row) =>
+          request
+            .input("companyId", sql.UniqueIdentifier, companyId)
+            .input("vendorName", sql.NVarChar(255), importText(row.vendorName))
+            .input("vendorNTN", sql.NVarChar(50), importText(row.vendorNTN))
+            .input("vendorCNIC", sql.NVarChar(15), importText(row.vendorCNIC))
+            .input("contactPersonName", sql.NVarChar(255), importText(row.contactPersonName))
+            .input("vendorAddress", sql.NVarChar(500), importText(row.vendorAddress))
+            .input("vendorPhone", sql.NVarChar(20), importText(row.vendorPhone))
+            .input("vendorEmail", sql.NVarChar(255), importText(row.vendorEmail))
+            .input("businessActivity", sql.NVarChar(sql.MAX), JSON.stringify(row.businessActivity || []))
+            .input("sector", sql.NVarChar(sql.MAX), JSON.stringify(row.sector || []))
+            .input("createdBy", sql.UniqueIdentifier, req.user.userId).query(`
+              INSERT INTO Vendors (
+                CompanyID, VendorName, VendorNTN, VendorCNIC, ContactPersonName, VendorAddress,
+                VendorPhone, VendorEmail, BusinessActivity, Sector, IsActive, CreatedBy, CreatedAt, UpdatedAt
+              )
+              VALUES (
+                @companyId, @vendorName, @vendorNTN, @vendorCNIC, @contactPersonName, @vendorAddress,
+                @vendorPhone, @vendorEmail, @businessActivity, @sector, 1, @createdBy, GETDATE(), GETDATE()
+              )
+            `),
+      },
+      rows
+    );
+
+    sendImportResult(res, result);
+  } catch (error) {
+    console.error("Error importing vendors:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to import vendors. Nothing was saved.",
+      errors: [],
+      error: error.message,
+    });
+  }
+});
+
+
+// ---------------------------------------------------------------------------
+// Duplicates already on file.
+//
+// The rules added on 2026-11-29 stop new duplicates, but say nothing about rows
+// that were there first. This reports them so they can be cleaned up from the
+// UI rather than from SQL Server Management Studio.
+//
+// Mounted at /api/duplicates/:target rather than /api/items/duplicates because
+// /api/vendors/:id is already registered and would capture "duplicates" as an id.
+// ---------------------------------------------------------------------------
+
+const DUPLICATE_REPORTS = {
+  items: {
+    noun: "items",
+    // Grouped on the same key the write path uses: trimmed, case-folded.
+    sql: `
+      WITH Keyed AS (
+        SELECT
+          ItemID AS id,
+          LOWER(LTRIM(RTRIM(HSCode))) + '|' + LOWER(LTRIM(RTRIM(CAST(Description AS NVARCHAR(450))))) AS groupKey,
+          HSCode + ' - ' + CAST(Description AS NVARCHAR(450)) AS label,
+          ItemCreateDate AS createdAt
+        FROM Items
+        WHERE CompanyID = @companyId
+      )
+      SELECT k.groupKey, k.id, k.label, k.createdAt
+      FROM Keyed k
+      JOIN (
+        SELECT groupKey FROM Keyed GROUP BY groupKey HAVING COUNT(*) > 1
+      ) d ON d.groupKey = k.groupKey
+      ORDER BY k.groupKey, k.createdAt
+    `,
+  },
+  customers: {
+    noun: "customers",
+    sql: `
+      WITH Keyed AS (
+        SELECT
+          CustomerID AS id,
+          LOWER(LTRIM(RTRIM(Buyer_NTNCNIC))) AS groupKey,
+          Buyer_Business_Name + ' (' + Buyer_NTNCNIC + ')' AS label,
+          CreatedAt AS createdAt
+        FROM Customers
+        WHERE CompanyID = @companyId AND IsActive = 1
+      )
+      SELECT k.groupKey, k.id, k.label, k.createdAt
+      FROM Keyed k
+      JOIN (
+        SELECT groupKey FROM Keyed GROUP BY groupKey HAVING COUNT(*) > 1
+      ) d ON d.groupKey = k.groupKey
+      ORDER BY k.groupKey, k.createdAt
+    `,
+  },
+  vendors: {
+    noun: "vendors",
+    sql: `
+      WITH Keyed AS (
+        SELECT
+          VendorID AS id,
+          LOWER(LTRIM(RTRIM(VendorNTN))) AS groupKey,
+          VendorName + ' (' + VendorNTN + ')' AS label,
+          CreatedAt AS createdAt
+        FROM Vendors
+        WHERE CompanyID = @companyId AND IsActive = 1
+      )
+      SELECT k.groupKey, k.id, k.label, k.createdAt
+      FROM Keyed k
+      JOIN (
+        SELECT groupKey FROM Keyed GROUP BY groupKey HAVING COUNT(*) > 1
+      ) d ON d.groupKey = k.groupKey
+      ORDER BY k.groupKey, k.createdAt
+    `,
+  },
+};
+
+app.get("/api/duplicates/:target", authenticateToken, async (req, res) => {
+  try {
+    const report = DUPLICATE_REPORTS[req.params.target];
+    if (!report) {
+      return res.status(404).json({
+        success: false,
+        message: "Unknown record type",
+        groups: [],
+      });
+    }
+
+    if (!isDbConnected) {
+      return res
+        .status(503)
+        .json({ success: false, message: "Database not connected", groups: [] });
+    }
+
+    const companyId = importCompanyId(req);
+    const pool = await sql.connect(dbConfig);
+    const result = await pool
+      .request()
+      .input("companyId", sql.UniqueIdentifier, companyId)
+      .query(report.sql);
+
+    // Rows arrive grouped and ordered oldest first, so the first of each group
+    // is the original and the rest are the copies.
+    const groups = [];
+    let current = null;
+
+    for (const row of result.recordset) {
+      if (!current || current.key !== row.groupKey) {
+        current = { key: row.groupKey, rows: [] };
+        groups.push(current);
+      }
+      current.rows.push({
+        id: row.id,
+        label: row.label,
+        createdAt: row.createdAt,
+      });
+    }
+
+    res.json({
+      success: true,
+      groups,
+      message:
+        groups.length === 0
+          ? `No duplicate ${report.noun} found`
+          : `${groups.length} duplicated ${
+              groups.length === 1 ? "value" : "values"
+            } across ${result.recordset.length} ${report.noun}`,
+    });
+  } catch (error) {
+    console.error("Error finding duplicates:", error);
+    res.status(500).json({
+      success: false,
+      message: "Failed to check for duplicates",
+      groups: [],
       error: error.message,
     });
   }

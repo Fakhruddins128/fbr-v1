@@ -45,8 +45,17 @@ import {
   Download as DownloadIcon,
   Search as SearchIcon,
 } from '@mui/icons-material';
-import { downloadCSVFile, formatCurrency, formatDate, parseCSV } from '../utils/formatUtils';
+import { downloadCSVFile, formatCurrency, formatDate } from '../utils/formatUtils';
 import { runBulkDelete, describeBulkDelete } from '../utils/bulkDelete';
+import {
+  parseImportFile,
+  summariseImport,
+  ImportError,
+  ColumnSpec
+} from '../utils/csvImport';
+import { bulkImport } from '../api/bulkImportApi';
+import ImportResultDialog from '../components/common/ImportResultDialog';
+import DuplicatesBanner from '../components/common/DuplicatesBanner';
 import useTableControls from '../hooks/useTableControls';
 import useRowSelection from '../hooks/useRowSelection';
 import SortableTableCell from '../components/common/SortableTableCell';
@@ -57,6 +66,28 @@ import { itemsApi, Item, CreateItemRequest } from '../api/itemsApi';
 
 /** Stable across renders, so the selection hook does not recompute needlessly. */
 const ITEM_ID = (item: Item) => item.itemId;
+
+/** One row of the import file, before the server validates it. */
+interface ItemImportRow extends Record<string, unknown> {
+  hsCode: string;
+  description: string;
+  unitPrice: string;
+  purchaseTaxValue: string;
+  salesTaxValue: string;
+  uom: string;
+  initialStock: string;
+}
+
+/** Mirrors the export template, so an exported file imports straight back. */
+const ITEM_IMPORT_COLUMNS: ColumnSpec<ItemImportRow>[] = [
+  { header: 'HSCode', field: 'hsCode', required: true },
+  { header: 'Description', field: 'description', required: true },
+  { header: 'UnitPrice', field: 'unitPrice', required: true },
+  { header: 'PurchaseTaxValue', field: 'purchaseTaxValue' },
+  { header: 'SalesTaxValue', field: 'salesTaxValue' },
+  { header: 'UoM', field: 'uom' },
+  { header: 'InitialStock', field: 'initialStock' }
+];
 
 interface ItemFormData {
   hsCode: string;
@@ -209,6 +240,7 @@ const Items: React.FC = () => {
         );
         handleCloseDialog();
         fetchItems();
+      setDuplicatesToken((n) => n + 1);
       } else {
         showSnackbar(response.message || 'Failed to save item', 'error');
       }
@@ -250,6 +282,7 @@ const Items: React.FC = () => {
       selection.clear();
       setPendingDelete(null);
       fetchItems();
+      setDuplicatesToken((n) => n + 1);
     } finally {
       setDeleting(false);
     }
@@ -258,82 +291,50 @@ const Items: React.FC = () => {
   const handleCSVUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    event.target.value = '';
 
-    if (!file.name.endsWith('.csv')) {
+    if (!file.name.toLowerCase().endsWith('.csv')) {
       showSnackbar('Please select a CSV file', 'error');
       return;
     }
 
     setUploading(true);
     try {
-      const text = await file.text();
-      // Quoted fields matter here: the default UoM contains commas
-      const rows = parseCSV(text);
-
-      if (rows.length < 2) {
-        showSnackbar('CSV file must contain headers and at least one data row', 'error');
-        return;
-      }
-
-      const headers = rows[0].map(h => h.trim().toLowerCase());
-      const requiredHeaders = ['hscode', 'description', 'unitprice', 'purchasetaxvalue', 'salestaxvalue'];
-
-      const missingHeaders = requiredHeaders.filter(header => !headers.includes(header));
-      if (missingHeaders.length > 0) {
-        showSnackbar(`Missing required headers: ${missingHeaders.join(', ')}`, 'error');
-        return;
-      }
-
-      let successCount = 0;
-      let errorCount = 0;
-
-      for (let i = 1; i < rows.length; i++) {
-        const values = rows[i].map(v => v.trim());
-        const valueOf = (header: string) => {
-          const index = headers.indexOf(header);
-          return index === -1 ? '' : values[index] ?? '';
-        };
-
-        const item: CreateItemRequest = {
-          hsCode: valueOf('hscode'),
-          description: valueOf('description'),
-          unitPrice: parseFloat(valueOf('unitprice')) || 0,
-          purchaseTaxValue: parseFloat(valueOf('purchasetaxvalue')) || 0,
-          salesTaxValue: parseFloat(valueOf('salestaxvalue')) || 0,
-          // The API rejects a blank UoM, so fall back to the form's default
-          uom: valueOf('uom') || 'Numbers, pieces, units',
-          initialStock: parseFloat(valueOf('initialstock')) || 0,
-        };
-
-        if (item.hsCode && item.description && item.unitPrice > 0) {
-          try {
-            const response = await itemsApi.createItem(item);
-            if (response.success) {
-              successCount++;
-            } else {
-              errorCount++;
-            }
-          } catch (error) {
-            errorCount++;
-          }
-        } else {
-          errorCount++;
-        }
-      }
-
-      showSnackbar(
-        `Import completed: ${successCount} items added, ${errorCount} errors`,
-        errorCount === 0 ? 'success' : 'error'
+      const { rows, errors } = parseImportFile<ItemImportRow>(
+        await file.text(),
+        ITEM_IMPORT_COLUMNS
       );
-      
-      if (successCount > 0) {
-        fetchItems();
+
+      // Structural problems are reported without troubling the server, and
+      // nothing is sent, so the import stays all-or-nothing either way.
+      if (errors.length > 0) {
+        setImportErrors(errors);
+        showSnackbar(summariseImport(0, errors, 'items', 'item').message, 'error');
+        return;
       }
+
+      const result = await bulkImport('items', rows);
+
+      if (!result.success) {
+        setImportErrors(
+          result.errors.length > 0
+            ? result.errors
+            : [{ row: 0, field: '', message: result.message }]
+        );
+        showSnackbar(result.message, 'error');
+        return;
+      }
+
+      showSnackbar(summariseImport(result.imported, [], 'items', 'item').message, 'success');
+      fetchItems();
+      setDuplicatesToken((n) => n + 1);
     } catch (error) {
-      showSnackbar('Failed to process CSV file', 'error');
+      showSnackbar(
+        error instanceof Error ? error.message : 'Failed to read the CSV file',
+        'error'
+      );
     } finally {
       setUploading(false);
-      event.target.value = '';
     }
   };
 
@@ -414,6 +415,10 @@ const Items: React.FC = () => {
   // also the only state in which nothing can be deleted.
   const [pendingDelete, setPendingDelete] = useState<Item[] | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [importErrors, setImportErrors] = useState<ImportError[]>([]);
+  // Bumped after anything that could change the duplicate picture, so the
+  // banner re-checks without reloading the page.
+  const [duplicatesToken, setDuplicatesToken] = useState(0);
 
   // Calculate summary statistics
   const totalItems = items.length;
@@ -623,6 +628,13 @@ const Items: React.FC = () => {
             {controls.rows.length} of {items.length} items
           </Typography>
         </Stack>
+
+        <DuplicatesBanner
+          target="items"
+          noun="items"
+          keyDescription="HS code and description"
+          refreshToken={duplicatesToken}
+        />
 
         <SelectionToolbar
           selectedCount={selection.selectedCount}
@@ -849,6 +861,13 @@ const Items: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <ImportResultDialog
+        open={importErrors.length > 0}
+        noun="items"
+        errors={importErrors}
+        onClose={() => setImportErrors([])}
+      />
 
       {/* Deletion is permanent here: /api/items issues a real DELETE, unlike
           customers and vendors which are deactivated. */}

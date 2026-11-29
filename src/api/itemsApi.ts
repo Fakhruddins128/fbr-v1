@@ -1,3 +1,4 @@
+import { readErrorMessage } from '../utils/apiError';
 import { API_BASE_URL } from '../services/api';
 
 export interface Item {
@@ -67,7 +68,9 @@ class ItemsApi {
       });
       
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
       
       const data = await response.json();
@@ -91,7 +94,9 @@ class ItemsApi {
       });
       
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
       
       const data = await response.json();
@@ -115,7 +120,9 @@ class ItemsApi {
       });
       
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
       
       const data = await response.json();
@@ -138,7 +145,9 @@ class ItemsApi {
       });
       
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
       
       const data = await response.json();

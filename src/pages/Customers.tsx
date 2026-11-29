@@ -53,6 +53,15 @@ import ConfirmDialog from '../components/common/ConfirmDialog';
 import SelectionToolbar from '../components/common/SelectionToolbar';
 import useRowSelection from '../hooks/useRowSelection';
 import { runBulkDelete, describeBulkDelete } from '../utils/bulkDelete';
+import {
+  parseImportFile,
+  summariseImport,
+  ImportError,
+  ColumnSpec
+} from '../utils/csvImport';
+import { bulkImport } from '../api/bulkImportApi';
+import ImportResultDialog from '../components/common/ImportResultDialog';
+import DuplicatesBanner from '../components/common/DuplicatesBanner';
 import { 
   BUSINESS_ACTIVITIES, 
   SECTORS, 
@@ -61,6 +70,35 @@ import {
 
 /** Stable across renders, so the selection hook does not recompute needlessly. */
 const CUSTOMER_ID = (customer: Customer) => customer.id;
+
+/** One row of the import file, before the server validates it. */
+interface CustomerImportRow extends Record<string, unknown> {
+  buyerNTNCNIC: string;
+  buyerNIC: string;
+  buyerNTN: string;
+  buyerBusinessName: string;
+  buyerProvince: string;
+  buyerAddress: string;
+  buyerRegistrationType: string;
+  buyerRegistrationNo: string;
+  buyerEmail: string;
+  buyerCellphone: string;
+  contactPersonName: string;
+}
+
+const CUSTOMER_IMPORT_COLUMNS: ColumnSpec<CustomerImportRow>[] = [
+  { header: 'BuyerNTNCNIC', field: 'buyerNTNCNIC', required: true },
+  { header: 'BuyerNIC', field: 'buyerNIC' },
+  { header: 'BuyerNTN', field: 'buyerNTN' },
+  { header: 'BuyerBusinessName', field: 'buyerBusinessName', required: true },
+  { header: 'BuyerProvince', field: 'buyerProvince', required: true },
+  { header: 'BuyerAddress', field: 'buyerAddress', required: true },
+  { header: 'BuyerRegistrationType', field: 'buyerRegistrationType', required: true },
+  { header: 'BuyerRegistrationNo', field: 'buyerRegistrationNo' },
+  { header: 'BuyerEmail', field: 'buyerEmail' },
+  { header: 'BuyerCellphone', field: 'buyerCellphone' },
+  { header: 'ContactPersonName', field: 'contactPersonName' }
+];
 
 interface CustomerFormData {
   buyerNTNCNIC: string;
@@ -284,6 +322,9 @@ const Customers: React.FC = () => {
       if (outcome.deletedRows.length > 0) {
         const removed = new Set(outcome.deletedRows.map((customer) => customer.id));
         setCustomers((previous) => previous.filter((customer) => !removed.has(customer.id)));
+        // This page prunes local state rather than refetching, so the banner
+        // has to be told that the duplicate picture may have changed.
+        setDuplicatesToken((n) => n + 1);
       }
 
       selection.clear();
@@ -335,82 +376,51 @@ const Customers: React.FC = () => {
   const handleCSVUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    event.target.value = '';
 
-    if (!file.name.endsWith('.csv')) {
+    if (!file.name.toLowerCase().endsWith('.csv')) {
       showSnackbar('Please select a CSV file', 'error');
       return;
     }
 
     setUploading(true);
     try {
-      const text = await file.text();
-      const lines = text.split('\n').filter(line => line.trim());
-      
-      if (lines.length < 2) {
-        showSnackbar('CSV file must contain at least a header and one data row', 'error');
+      const { rows, errors } = parseImportFile<CustomerImportRow>(
+        await file.text(),
+        CUSTOMER_IMPORT_COLUMNS
+      );
+
+      if (errors.length > 0) {
+        setImportErrors(errors);
+        showSnackbar(summariseImport(0, errors, 'customers', 'customer').message, 'error');
         return;
       }
 
-      const headers = lines[0].split(',').map(h => h.trim().toLowerCase());
-      const requiredHeaders = ['buyerntncnic', 'buyerbusinessname', 'buyerprovince', 'buyeraddress', 'buyerregistrationtype'];
-      
-      const missingHeaders = requiredHeaders.filter(h => !headers.includes(h));
-      if (missingHeaders.length > 0) {
-        showSnackbar(`Missing required columns: ${missingHeaders.join(', ')}`, 'error');
+      const result = await bulkImport('customers', rows);
+
+      if (!result.success) {
+        setImportErrors(
+          result.errors.length > 0
+            ? result.errors
+            : [{ row: 0, field: '', message: result.message }]
+        );
+        showSnackbar(result.message, 'error');
         return;
-      }
-
-      let successCount = 0;
-      let errorCount = 0;
-
-      for (let i = 1; i < lines.length; i++) {
-        const values = lines[i].split(',').map(v => v.trim());
-        if (values.length !== headers.length) continue;
-
-        const customer: CreateCustomerRequest = {
-          buyerNTNCNIC: values[headers.indexOf('buyerntncnic')] || '',
-          buyerNIC: values[headers.indexOf('buyernic')] || '',
-          buyerNTN: values[headers.indexOf('buyerntn')] || '',
-          buyerBusinessName: values[headers.indexOf('buyerbusinessname')] || '',
-          buyerProvince: values[headers.indexOf('buyerprovince')] || '',
-          buyerAddress: values[headers.indexOf('buyeraddress')] || '',
-          buyerRegistrationType: values[headers.indexOf('buyerregistrationtype')] || '',
-          buyerRegistrationNo: values[headers.indexOf('buyerregistrationno')] || '',
-          buyerEmail: values[headers.indexOf('buyeremail')] || '',
-          buyerCellphone: values[headers.indexOf('buyercellphone')] || '',
-          contactPersonName: values[headers.indexOf('contactpersonname')] || '',
-        };
-
-        if (customer.buyerNTNCNIC && customer.buyerBusinessName && customer.buyerProvince) {
-          try {
-            const response = await customerApi.createCustomer(customer);
-            if (response.success) {
-              successCount++;
-            } else {
-              errorCount++;
-            }
-          } catch (error) {
-            errorCount++;
-          }
-        } else {
-          errorCount++;
-        }
       }
 
       showSnackbar(
-        `Import completed: ${successCount} customers added, ${errorCount} errors`,
-        errorCount === 0 ? 'success' : 'error'
+        summariseImport(result.imported, [], 'customers', 'customer').message,
+        'success'
       );
-      
-      if (successCount > 0) {
-        fetchCustomers();
-      }
+      fetchCustomers();
+      setDuplicatesToken((n) => n + 1);
     } catch (error) {
-      showSnackbar('Failed to process CSV file', 'error');
+      showSnackbar(
+        error instanceof Error ? error.message : 'Failed to read the CSV file',
+        'error'
+      );
     } finally {
       setUploading(false);
-      // Reset file input
-      event.target.value = '';
     }
   };
 
@@ -515,6 +525,10 @@ const Customers: React.FC = () => {
   // also the only state in which nothing can be deleted.
   const [pendingDelete, setPendingDelete] = useState<Customer[] | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [importErrors, setImportErrors] = useState<ImportError[]>([]);
+  // Bumped after anything that could change the duplicate picture, so the
+  // banner re-checks without reloading the page.
+  const [duplicatesToken, setDuplicatesToken] = useState(0);
 
 
 
@@ -703,6 +717,13 @@ const Customers: React.FC = () => {
             {controls.rows.length} of {customers.length} customers
           </Typography>
         </Stack>
+
+        <DuplicatesBanner
+          target="customers"
+          noun="customers"
+          keyDescription="NTN/CNIC"
+          refreshToken={duplicatesToken}
+        />
 
         <SelectionToolbar
           selectedCount={selection.selectedCount}
@@ -1008,6 +1029,13 @@ const Customers: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <ImportResultDialog
+        open={importErrors.length > 0}
+        noun="customers"
+        errors={importErrors}
+        onClose={() => setImportErrors([])}
+      />
 
       {/* /api/customers deactivates rather than deletes (IsActive = 0), so the
           wording says so: nothing already invoiced to the customer is lost. */}

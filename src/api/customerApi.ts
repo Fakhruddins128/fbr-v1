@@ -1,3 +1,4 @@
+import { readErrorMessage } from '../utils/apiError';
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5001';
 
 export interface Customer {
@@ -64,7 +65,9 @@ class CustomerApi {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
 
       const result = await response.json();
@@ -87,7 +90,9 @@ class CustomerApi {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
 
       const result = await response.json();
@@ -124,7 +129,9 @@ class CustomerApi {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
 
       const result = await response.json();
@@ -146,7 +153,9 @@ class CustomerApi {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        // Keep the server's explanation: a 409 here carries the duplicate or
+        // in-use message the user needs to act on.
+        throw new Error(await readErrorMessage(response));
       }
 
       const result = await response.json();

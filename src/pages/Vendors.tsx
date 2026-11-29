@@ -61,9 +61,39 @@ import ConfirmDialog from '../components/common/ConfirmDialog';
 import SelectionToolbar from '../components/common/SelectionToolbar';
 import useRowSelection from '../hooks/useRowSelection';
 import { runBulkDelete, describeBulkDelete } from '../utils/bulkDelete';
+import {
+  parseImportFile,
+  summariseImport,
+  ImportError,
+  ColumnSpec
+} from '../utils/csvImport';
+import { bulkImport } from '../api/bulkImportApi';
+import ImportResultDialog from '../components/common/ImportResultDialog';
+import DuplicatesBanner from '../components/common/DuplicatesBanner';
 
 /** Stable across renders, so the selection hook does not recompute needlessly. */
 const VENDOR_ID = (vendor: Vendor) => vendor.vendorId;
+
+/** One row of the import file, before the server validates it. */
+interface VendorImportRow extends Record<string, unknown> {
+  vendorName: string;
+  vendorNTN: string;
+  vendorCNIC: string;
+  contactPersonName: string;
+  vendorAddress: string;
+  vendorPhone: string;
+  vendorEmail: string;
+}
+
+const VENDOR_IMPORT_COLUMNS: ColumnSpec<VendorImportRow>[] = [
+  { header: 'VendorName', field: 'vendorName', required: true },
+  { header: 'VendorNTN', field: 'vendorNTN', required: true },
+  { header: 'VendorCNIC', field: 'vendorCNIC' },
+  { header: 'ContactPersonName', field: 'contactPersonName' },
+  { header: 'VendorAddress', field: 'vendorAddress', required: true },
+  { header: 'VendorPhone', field: 'vendorPhone', required: true },
+  { header: 'VendorEmail', field: 'vendorEmail', required: true }
+];
 
 interface VendorFormData {
   vendorName: string;
@@ -318,6 +348,7 @@ const Vendors: React.FC = () => {
         );
         handleCloseDialog();
         fetchVendors();
+      setDuplicatesToken((n) => n + 1);
       } else {
         showSnackbar(response.error || 'Failed to save vendor', 'error');
       }
@@ -357,6 +388,7 @@ const Vendors: React.FC = () => {
       selection.clear();
       setPendingDelete(null);
       fetchVendors();
+      setDuplicatesToken((n) => n + 1);
     } finally {
       setDeleting(false);
     }
@@ -365,80 +397,51 @@ const Vendors: React.FC = () => {
   const handleCSVUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    event.target.value = '';
 
-    if (!file.name.endsWith('.csv')) {
+    if (!file.name.toLowerCase().endsWith('.csv')) {
       showSnackbar('Please select a CSV file', 'error');
       return;
     }
 
     setUploading(true);
     try {
-      const text = await file.text();
-      const lines = text.split('\n').filter(line => line.trim());
-      
-      if (lines.length < 2) {
-        showSnackbar('CSV file must contain at least a header and one data row', 'error');
+      const { rows, errors } = parseImportFile<VendorImportRow>(
+        await file.text(),
+        VENDOR_IMPORT_COLUMNS
+      );
+
+      if (errors.length > 0) {
+        setImportErrors(errors);
+        showSnackbar(summariseImport(0, errors, 'vendors', 'vendor').message, 'error');
         return;
       }
 
-      const headers = lines[0].split(',').map(h => h.trim().toLowerCase());
-      const requiredHeaders = ['vendorname', 'vendorntn', 'vendoraddress', 'vendorphone'];
-      
-      const missingHeaders = requiredHeaders.filter(h => !headers.includes(h));
-      if (missingHeaders.length > 0) {
-        showSnackbar(`Missing required columns: ${missingHeaders.join(', ')}`, 'error');
+      const result = await bulkImport('vendors', rows);
+
+      if (!result.success) {
+        setImportErrors(
+          result.errors.length > 0
+            ? result.errors
+            : [{ row: 0, field: '', message: result.message }]
+        );
+        showSnackbar(result.message, 'error');
         return;
-      }
-
-      let successCount = 0;
-      let errorCount = 0;
-
-      for (let i = 1; i < lines.length; i++) {
-        const values = lines[i].split(',').map(v => v.trim());
-        if (values.length !== headers.length) continue;
-
-        const vendor: VendorFormData = {
-          vendorName: values[headers.indexOf('vendorname')] || '',
-          vendorNTN: values[headers.indexOf('vendorntn')] || '',
-          vendorCNIC: values[headers.indexOf('vendorcnic')] || '',
-          contactPersonName: values[headers.indexOf('contactpersonname')] || '',
-          vendorAddress: values[headers.indexOf('vendoraddress')] || '',
-          vendorPhone: values[headers.indexOf('vendorphone')] || '',
-          vendorEmail: values[headers.indexOf('vendoremail')] || '',
-          businessActivity: [],
-          sector: [],
-        };
-
-        if (vendor.vendorName && vendor.vendorNTN && vendor.vendorAddress && vendor.vendorPhone) {
-          try {
-            const response = await vendorApi.createVendor(vendor);
-            if (response.success) {
-              successCount++;
-            } else {
-              errorCount++;
-            }
-          } catch (error) {
-            errorCount++;
-          }
-        } else {
-          errorCount++;
-        }
       }
 
       showSnackbar(
-        `Import completed: ${successCount} vendors added, ${errorCount} errors`,
-        errorCount === 0 ? 'success' : 'error'
+        summariseImport(result.imported, [], 'vendors', 'vendor').message,
+        'success'
       );
-      
-      if (successCount > 0) {
-        fetchVendors();
-      }
+      fetchVendors();
+      setDuplicatesToken((n) => n + 1);
     } catch (error) {
-      showSnackbar('Failed to process CSV file', 'error');
+      showSnackbar(
+        error instanceof Error ? error.message : 'Failed to read the CSV file',
+        'error'
+      );
     } finally {
       setUploading(false);
-      // Reset file input
-      event.target.value = '';
     }
   };
 
@@ -526,6 +529,10 @@ const Vendors: React.FC = () => {
   // also the only state in which nothing can be deleted.
   const [pendingDelete, setPendingDelete] = useState<Vendor[] | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [importErrors, setImportErrors] = useState<ImportError[]>([]);
+  // Bumped after anything that could change the duplicate picture, so the
+  // banner re-checks without reloading the page.
+  const [duplicatesToken, setDuplicatesToken] = useState(0);
 
   if (loading) {
     return (
@@ -686,6 +693,13 @@ const Vendors: React.FC = () => {
             {controls.rows.length} of {vendors.length} vendors
           </Typography>
         </Stack>
+
+        <DuplicatesBanner
+          target="vendors"
+          noun="vendors"
+          keyDescription="NTN"
+          refreshToken={duplicatesToken}
+        />
 
         <SelectionToolbar
           selectedCount={selection.selectedCount}
@@ -976,6 +990,13 @@ const Vendors: React.FC = () => {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <ImportResultDialog
+        open={importErrors.length > 0}
+        noun="vendors"
+        errors={importErrors}
+        onClose={() => setImportErrors([])}
+      />
 
       {/* /api/vendors deactivates rather than deletes (IsActive = 0), so the
           wording says so: nothing already recorded against the vendor is lost. */}
